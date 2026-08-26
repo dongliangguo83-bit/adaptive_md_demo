@@ -35,7 +35,8 @@ adaptive_md_demo/
 │   ├── system.xml            #   OpenMM 力场系统（amber99sb + tip3p, PME）
 │   ├── integrator.xml        #   Langevin 积分器（300 K, dt=2 fs）
 │   └── make_system.py        #   清洗 PDB + 用当前 OpenMM 重新生成两个 XML
-├── 1_setup_project.py        # 建项目：文件、引擎、MSM 分析器
+├── prepare_pdb_md.py         # PDB ID/本地 PDB：清洗、溶剂化、加盐、生成 OpenMM 输入
+├── 1_setup_project.py        # 建项目：文件、引擎、MSM 分析器（支持 prepared/）
 ├── 2_strategy.py             # 自适应策略（generator 函数 + 收敛判据）
 ├── worker_main.py            # 本地 native worker（独立进程）
 ├── 3_run.py                  # 主程序：worker + 策略事件循环
@@ -46,17 +47,62 @@ adaptive_md_demo/
 └── setup.sh                  # 一键环境安装（venv + MongoDB）
 ```
 
-## 快速开始
+## 快速开始：先做准备，再计算
+
+仓库原来的 alanine 是一个很小的 smoke test。对典型的 RCSB PDB ID，
+不要把原始 PDB 直接交给 MD；先执行下面两步。第二步只向 MongoDB
+注册输入文件，**不会创建轨迹，也不会启动计算**。
 
 ```bash
 bash setup.sh                 # 建 venv、装依赖、启动本地 MongoDB
 source .venv/bin/activate
 
-python system/alanine/make_system.py  # 首次：清洗 PDB + 生成 OpenMM XML
-python 1_setup_project.py             # 创建项目 alanine-demo（幂等，可重复执行）
-python 3_run.py                       # 跑自适应采样（前台，Ctrl-C 可中断）
-python 4_analyze.py --export-dir out/ # 查看/导出最终 MSM
+# 例：ubiquitin 的 RCSB PDB ID；可换成任意四字符 PDB ID
+python prepare_pdb_md.py --pdb-id 1UBQ
+python 1_setup_project.py \
+    --project 1ubq-md --prepared-dir prepared/1ubq
+
+# 计算资源就绪后才执行；这一步才会产生轨迹
+python 3_run.py --project 1ubq-md \
+    --initial-trajs 4 --initial-length 100000 \
+    --n-loops 3 --loop-trajs 4 --loop-length 50000
+python 4_analyze.py --project 1ubq-md \
+    --prepared-dir prepared/1ubq --export-dir out/1ubq
 ```
+
+`prepare_pdb_md.py` 的输出是一个小而完整的部署包：
+
+```
+prepared/1ubq/
+├── source.pdb       # RCSB 原始文件（用于溯源）
+├── topology.pdb     # 单模型、加氢、溶剂化、0.15 M 离子后的拓扑/坐标
+├── system.xml       # PME + Amber14 + TIP3P 的 OpenMM System
+├── integrator.xml   # Langevin，300 K，0.002 ps = 2 fs
+└── manifest.json    # SHA256、清洗统计、参数、原子/粒子数和存储策略
+```
+
+其中 `source.pdb` 只保留一份，清洗中间文件在临时目录中自动删除。
+若当前环境还没装 OpenMM，可以先运行
+`python prepare_pdb_md.py --pdb-id 1UBQ --plan-only` 完成下载和源文件
+检查；安装依赖后用 `--force` 重跑即可。缺失重原子或缺失环区的体系建议
+额外安装 PDBFixer（conda-forge），例如
+`conda install -c conda-forge pdbfixer`，并在确认建模合理后使用
+`--add-missing-residues`。
+
+### 存储受限时的默认策略
+
+- `1_setup_project.py` 对 prepared 系统默认每 **100 个积分步**保存一帧，
+  即 200 fs/帧；仍保留低频的全原子 `master.dcd`，因此自适应挑帧功能不
+  会失效，同时保存 `protein.dcd` 供 PyEMMA 分析。
+- 每条轨迹开始前默认做能量最小化和 1000 步不写盘的热化；可用
+  `--no-minimize` 或 `--equilibration-steps 0` 明确关闭。
+- `prepare_pdb_md.py` 和 `1_setup_project.py` 都不运行 MD；轨迹只会在
+  明确执行 `3_run.py` 后写入项目的 `shared_path`。不要把 shared path
+  放在仓库内。
+- 粗略磁盘估算为
+  `12 × 原子数 × (积分步数 / output_stride)` 字节/条全原子 DCD，
+  再加上分析子集和少量头信息。若仍不足，增大 `--output-stride`，但
+  必须相应增大 MSM/tICA lag，并确保每条轨迹至少有几十帧。
 
 `3_run.py` 主要参数：
 
@@ -75,25 +121,44 @@ python 3_run.py \
 
 ## 工作流程详解
 
+### Step 0 —— `prepare_pdb_md.py`：PDB ID 的计算前准备
+
+这是典型 PDB ID 部署新增的步骤。脚本从 RCSB 下载（或读取
+`--input` 本地文件），进行以下**不耗 MD 轨迹存储**的准备：
+
+1. 检查原子数、链数、模型数、alternate location 和 CRYST1；
+2. 只保留第一个模型和首选 alternate location；默认去掉晶体水、离子
+   和未参数化配体（这些 HETATM 会记录在 `manifest.json`）；
+3. 有 PDBFixer 时补齐缺失重原子/氢，并可显式用
+   `--add-missing-residues` 建模缺失环区；
+4. 用 OpenMM `Modeller` 按 1.0 nm padding 溶剂化，去离子后中和并加入
+   0.15 M 盐；
+5. 生成与坐标严格匹配的 `topology.pdb`、`system.xml` 和
+   `integrator.xml`，最后检查原子数等于 System 粒子数且存在周期盒。
+
+默认采用 `amber14-all.xml` + `amber14/tip3p.xml`、PME、1 nm cutoff、
+NPT（1 bar，300 K）。任意配体/金属的正式模拟需要单独的参数化流程；
+不能因为 PDB 能下载就假设力场已经覆盖它。该脚本从不调用
+`Simulation.step()`，所以运行准备命令不会偷偷消耗计算配额或生成 DCD。
+
 ### Step 1 —— `1_setup_project.py`
 
-> 首次使用前先运行 `python system/alanine/make_system.py`。仓库原始
-> `alanine.pdb`（2018 年 MDTraj 导出）有两个缺陷：同一残基内两个原子
-> 同名 `H`（新版 OpenMM 会直接丢掉一个原子），以及 CRYST1 盒子（2 nm）
-> 装不下坐标（~2.1 nm）。脚本会把封端分子拆成标准 `ACE/ALA/NME` 三个
-> 残基、重命名原子，并自动把盒子修正为容纳全部坐标，再用当前 OpenMM
-> 生成 `system.xml` / `integrator.xml`。
+对 `--prepared-dir prepared/1ubq`，脚本把三份输入加载到 AdaptiveMD 的
+MongoDB FileStore，并注册：
 
-- 创建 `Project('alanine-demo')`，所有对象（文件、引擎、轨迹、任务、
-  模型、worker）都存入 **MongoDB**（框架用 DB 作为进程间通信层）；
-- 加载体系文件：`alanine_clean.pdb`、`system.xml`、`integrator.xml`
-  （`File('file://...').load()` 会把文件内容存进 DB 的 FileStore）；
+- 创建 `Project('1ubq-md')`，所有对象（文件、引擎、轨迹、任务、模型、
+  worker）都存入 **MongoDB**（框架用 DB 作为进程间通信层）；
+- 加载 `topology.pdb`、`system.xml`、`integrator.xml`（`File.load()` 会
+  把输入内容存进 DB 的 FileStore）；
 - 创建 `OpenMMEngine` 并注册两类输出：
-  - `master.dcd`：全原子、每步存一帧 —— **主动采样时作为取帧来源**
-    （必须有 selection=None 的输出，否则 `find_ml_next_frame` 无法分叉）；
-  - `protein.dcd`：仅肽原子 —— PyEMMA 实际分析的对象；
-- 创建 `PyEMMAAnalysis`（featurizer：`add_backbone_torsions`，
-  即肽主链二面角），名为 `pyemma`。
+  - `master.dcd`：低频全原子帧 —— **主动采样时作为取帧来源**（必须有
+    `selection=None` 的输出，否则 `find_ml_next_frame` 无法分叉）；
+  - `protein.dcd`：仅分析选择集 —— PyEMMA 实际分析的对象；
+- 创建 `PyEMMAAnalysis`（默认 featurizer：`add_backbone_torsions`，
+  即蛋白主链二面角），名为 `pyemma`。
+
+两类 DCD 使用相同的 `output_stride`。每条 trajectory 还会在写盘前
+默认最小化并做 1000 步不写盘的热化；这些步骤不计入生产轨迹长度。
 
 ### Step 2 —— `2_strategy.py`（核心）
 
@@ -134,19 +199,33 @@ yield task.is_done                      # 等 MSM 重建完成
 
 ## 换成自己的体系
 
-1. 准备 `protein.pdb`（**已溶化、带周期性边界、盒子装得下所有原子**
-   的坐标；用当前版本的 OpenMM/MDTraj 检查一遍 PDB 解析是否丢原子）；
-2. 参考 `system/alanine/make_system.py` 写你的构建脚本，用 OpenMM
-   生成 `system.xml` / `integrator.xml`（换你的力场即可，注意
-   OpenMM 8 力场文件名：`amber99sb.xml`、`amber99sbildn.xml`、
-   `charmm36.xml`、`tip3p.xml` ...）；
-3. 在 `1_setup_project.py` 里改 `File(...)` 路径、
-   `engine.args`（平台：`-p CPU / CUDA / OpenCL`）、
-   输出类型与 `PyEMMAAnalysis(features=...)`；
-4. 按体系大小调 `--loop-length`（步数）、`msm-lag`、`tica-lag`
-   （一般 lag 应明显大于最快运动的时间尺度）。**轨迹不要太短**：
-   几十步的轨迹里特征几乎是常数，tICA 会报 `ZeroRankError`
-   （demo 默认 200 步/条起步）。
+### PDB ID（推荐入口）
+
+```bash
+python prepare_pdb_md.py --pdb-id 4INS --output-dir /scratch/$USER/prepared/4ins
+python 1_setup_project.py --project 4ins-md \
+    --prepared-dir /scratch/$USER/prepared/4ins \
+    --shared-path /scratch/$USER/admd/4ins-md --platform CUDA
+```
+
+若用本地 PDB，把 `--pdb-id` 换成 `--input protein.pdb`。脚本默认针对
+“蛋白 + 水 + 盐”的典型体系；PDB 里的配体、金属和特殊残基若要保留，
+请先单独做 GAFF/GAFF2、CGenFF 或其它适用参数化，并把相应力场文件
+传给准备脚本，不能直接套 Amber 蛋白力场。
+
+### 已有系统输入
+
+若已经有**已溶化、带周期性边界且盒子容纳全部原子**的 PDB，也可以参考
+`system/alanine/make_system.py` 用当前 OpenMM 生成同目录的
+`topology.pdb`、`system.xml` 和 `integrator.xml`，再通过
+`1_setup_project.py --prepared-dir <目录>` 注册。无论哪种入口，都要用
+当前版本的 OpenMM/MDTraj 检查 PDB 解析是否丢原子，并确认
+`system.getNumParticles() == topology.getNumAtoms()`。
+
+最后按体系大小调 `--loop-length`（步数）、`--output-stride`、`msm-lag`
+和 `tica-lag`（一般 lag 应明显大于最快运动的时间尺度）。**轨迹不要太短**：
+几十步的轨迹里特征几乎是常数，tICA 会报 `ZeroRankError`；分析 stride 为
+100 时，建议每条生产轨迹至少 10000 个 native steps（得到约 100 帧）。
 
 ## 上 HPC（RADICAL-Pilot）
 
@@ -175,9 +254,10 @@ MD 在计算节点。
 | `mongodb/syncvar.py` | `find_and_modify(query=)` -> `find_one_and_update(filter=)`（pymongo 4） |
 | `mongodb/base.py` | `hex_t` 在 py3 下会拼出 `'0x..L'` 后缀（移植 bug）-> 纯 `hex()`，否则 GridFS 文件永远查不到 |
 | `worker.py` | `Worker(heartbeat=None)` 默认值导致 `'>' not supported between float and NoneType` -> 默认 10（与官方脚本一致） |
-| `engine/openmm/openmmrun.py` | `simtk.*` -> `openmm.*`；`DCDReporter` 原子子集关键字双兼容（OpenMM 8.0 `atomIndices` / ≥8.1 `atomSubset`）；修正平台属性名（`CPU_Threads` -> `Threads` 等）；消除裸 `except`；修复 selection 分支误用 `md.reporters.DCDReporter` 的 bug |
+| `engine/openmm/openmmrun.py` | `simtk.*` -> `openmm.*`；`DCDReporter` 原子子集关键字双兼容（OpenMM 8.0 `atomIndices` / ≥8.1 `atomSubset`）；修正平台属性名（`CPU_Threads` -> `Threads` 等）；消除裸 `except`；修复 selection 分支误用 `md.reporters.DCDReporter` 的 bug；新增每条轨迹的最小化和不写盘热化选项 |
 | `analysis/pyemma/_remote.py` | 适配 PyEMMA 2.x（`tica(data, lag=, weights=, stride=)` 函数接口，旧版 `lagtime=` 自动回退）；返回值全部转成 JSON 安全类型（ujson 写 `output.json` 存 DB） |
 | `analysis/pyemma/emma.py` | `PythonTask(self, resource_name, ...)` 位置参数错位 -> 关键字参数 |
+| `system/alanine/make_system.py` | 修正积分步长单位：`0.002 ps = 2 fs`，并同步修正仓库内 `integrator.xml` |
 
 其余核心模块（project/worker/task/scheduler/mongodb 等）master 分支
 已是 Python 3，未改动；`adaptivemd/rp/`（RADICAL-Pilot 客户端层）

@@ -12,6 +12,7 @@
 #   * DCDReporter `atomIndices` keyword (OpenMM 8)
 #   * modern platform property names (e.g. CPU -> Threads)
 #   * no bare except clauses
+#   * optional per-trajectory minimisation and unreported equilibration
 ##############################################################################
 from __future__ import absolute_import, print_function
 
@@ -254,7 +255,21 @@ if __name__ == '__main__':
         type=int, default=300,
         help='temperature if not given in integrator xml')
 
+    parser.add_argument(
+        '--minimize',
+        action='store_true',
+        help='minimize the starting coordinates before equilibration/production')
+
+    parser.add_argument(
+        '--equilibration-steps',
+        type=int, default=0,
+        help='unreported thermalisation steps before production (default: 0)')
+
     args = parser.parse_args()
+    if args.length < 0 or args.interval_store < 1 or args.interval_report < 1:
+        parser.error('length must be non-negative and reporting intervals must be positive')
+    if args.equilibration_steps < 0:
+        parser.error('equilibration-steps must be non-negative')
 
     print('GO...')
 
@@ -330,6 +345,19 @@ if __name__ == '__main__':
         print('# temperature:', temperature)
 
         simulation.context.setVelocitiesToTemperature(temperature)
+
+    # Preparation and production are intentionally separate.  A fresh PDB
+    # (and every adaptive branch) starts with minimisation plus optional
+    # thermalisation, but those steps are not written into the production
+    # trajectory or counted in its requested length.
+    if args.minimize:
+        print('MINIMIZE START')
+        simulation.minimizeEnergy()
+        print('MINIMIZE DONE')
+    if args.equilibration_steps:
+        print('EQUILIBRATION START (%d steps)' % args.equilibration_steps)
+        simulation.step(args.equilibration_steps)
+        print('EQUILIBRATION DONE')
 
     output = args.output
 

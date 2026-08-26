@@ -23,6 +23,9 @@ worker.log
 out/
 *.csv
 
+# PDB preparation outputs (keep only the recipe and manifest in Git)
+prepared/
+
 # MongoDB data
 mongo-data/
 

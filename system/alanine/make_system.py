@@ -125,7 +125,7 @@ def build(clean_pdb=CLEAN_PDB,
           timestep=0.002):
     from openmm import XmlSerializer, LangevinIntegrator
     from openmm.app import PDBFile, ForceField, PME, HBonds
-    from openmm.unit import kelvin, picosecond, femtoseconds, nanometer
+    from openmm.unit import kelvin, picosecond, nanometer
 
     pdb = PDBFile(clean_pdb)
     n_atoms = pdb.topology.getNumAtoms()
@@ -141,8 +141,10 @@ def build(clean_pdb=CLEAN_PDB,
         'system has %d particles but topology has %d atoms' \
         % (system.getNumParticles(), n_atoms)
 
+    # ``timestep`` is expressed in picoseconds: 0.002 ps = 2 fs.
+    # Multiplying 0.002 by femtoseconds would accidentally produce 0.002 fs.
     integrator = LangevinIntegrator(
-        temperature*kelvin, friction/picosecond, timestep*femtoseconds)
+        temperature*kelvin, friction/picosecond, timestep*picosecond)
 
     with open(out_system, 'w') as f:
         f.write(XmlSerializer.serialize(system))

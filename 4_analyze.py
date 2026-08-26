@@ -9,9 +9,11 @@ optionally exports P / timescales / counts to CSV.
 Usage:
     python 4_analyze.py [--project alanine-demo]
                         [--dblocation localhost:27017]
+                        [--prepared-dir prepared/1ubq]
                         [--export-dir out/]
 """
 import argparse
+import json
 import math
 import os
 import sys
@@ -39,7 +41,31 @@ def main():
     ap.add_argument('--dblocation', default='localhost:27017')
     ap.add_argument('--export-dir', default=None,
                     help='export P / timescales / counts to CSV in this folder')
+    ap.add_argument('--prepared-dir', default=None,
+                    help='preparation directory; reads timestep and output stride from manifest.json')
+    ap.add_argument('--frame-time-fs', type=float, default=None,
+                    help='time between saved frames in fs; overrides manifest (use this if setup stride was overridden)')
     args = ap.parse_args()
+
+    frame_time_fs = args.frame_time_fs
+    if frame_time_fs is None and args.prepared_dir:
+        manifest_path = os.path.join(os.path.expanduser(args.prepared_dir),
+                                     'manifest.json')
+        if not os.path.exists(manifest_path):
+            sys.exit('manifest not found in prepared directory: %s' % manifest_path)
+        with open(manifest_path) as handle:
+            manifest = json.load(handle)
+        if manifest.get('status') != 'prepared':
+            sys.exit('prepared directory is not ready: status=%s' %
+                     manifest.get('status'))
+        params = manifest.get('parameters', {})
+        stride = manifest.get('storage_policy', {}).get(
+            'output_stride_native_steps', 1)
+        frame_time_fs = float(params.get('timestep_fs', 2.0)) * stride
+    if frame_time_fs is None:
+        frame_time_fs = 2.0
+    if frame_time_fs <= 0:
+        ap.error('--frame-time-fs must be positive')
 
     from adaptivemd import Project
     from adaptivemd.mongodb import MongoDBStorage
@@ -73,7 +99,9 @@ def main():
         feat['n_features'], feat['features']))
     print('tICA         : dim %d, lag %d' % (tica['dimension'], tica['lagtime']))
     print('clustering   : k = %d' % clu['k'])
-    print('MSM lagtime  : %d frames (%.1f fs)' % (lag, lag * 2.0))
+    print('frame spacing: %.1f fs' % frame_time_fs)
+    print('MSM lagtime  : %d frames (%.1f fs)' %
+          (lag, lag * frame_time_fs))
 
     print('\nTransition matrix P:')
     np.set_printoptions(precision=4, suppress=True, linewidth=100)
@@ -90,7 +118,8 @@ def main():
 
     eig = np.asarray(msm.get('eigenvalues', []))
     if eig.size > 1:
-        ts = timescales_from_eigenvalues(eig, lag)
+        ts = timescales_from_eigenvalues(eig, lag,
+                                         frame_time_fs=frame_time_fs)
         print('\nImplied timescales (fs):')
         for i, t in enumerate(ts[:5], start=1):
             if not math.isinf(t) and not (isinstance(t, float) and math.isnan(t)):
@@ -108,8 +137,9 @@ def main():
                    comments='')
         if eig.size > 1:
             np.savetxt(os.path.join(args.export_dir, 'timescales.csv'),
-                       timescales_from_eigenvalues(eig, lag).reshape(-1, 1),
-                       delimiter=',', header='tau_frames_fs', comments='')
+                       timescales_from_eigenvalues(
+                           eig, lag, frame_time_fs=frame_time_fs).reshape(-1, 1),
+                       delimiter=',', header='tau_fs', comments='')
         print('\nExported CSV files to %s' % args.export_dir)
 
     project.close()
