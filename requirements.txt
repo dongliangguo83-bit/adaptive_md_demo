@@ -1,0 +1,23 @@
+# AdaptiveMD demo project -- Python >= 3.9 (3.10-3.12 recommended;
+# 3.12+ needs the patched pyemma source build handled by setup.sh)
+
+# --- framework core -------------------------------------------------------
+six
+ujson
+pymongo>=4
+numpy
+
+# --- MD engine ------------------------------------------------------------
+openmm>=8
+
+# --- analysis (MSM) --------------------------------------------------------
+mdtraj>=1.9        # provides the `mdconvert` CLI used by the tasks
+# pyemma is installed from a patched sdist by setup.sh (no PyPI wheels);
+# build dependencies:
+pybind11
+cython
+setuptools
+
+# --- optional: only needed for RADICAL-Pilot / HPC submission -------------
+# radical.pilot
+# saga
